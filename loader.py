@@ -102,7 +102,80 @@ def _row_from_payload(row: dict, payload: dict) -> dict:
     }
 
 
+def _parse_event_export(path: Path) -> pd.DataFrame:
+    """Snowflake export with one row per validation beacon (QA_* columns, 100+ columns).
+
+    There is no per-run summary, so beacons are rolled up to one row per QA_SOURCE_FILE: a run is
+    Failed if any of its validations failed. Only the QA_* columns are read; the user, IP and geo
+    columns in this export are ignored and never stored.
+    """
+    runs: dict[str, dict] = {}
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            src = row.get("QA_SOURCE_FILE")
+            if not src:
+                continue
+            r = runs.get(src)
+            if r is None:
+                exec_id = row.get("QA_TEST_EXECUTION_ID") or ""
+                parts = exec_id.split(":")
+                r = runs[src] = {
+                    "source_file": src, "artifact_name": row.get("QA_ARTIFACT_NAME") or None,
+                    "workflow": parts[2] if len(parts) > 2 else None, "brand": row.get("QA_BRAND") or None,
+                    "test_name": row.get("QA_TEST_NAME") or None, "platform": row.get("QA_TEST_PLATFORM") or None,
+                    "browser": None, "environment": row.get("QA_ENVIRONMENT") or None,
+                    "beacons": [], "total": 0, "failed": 0, "first_failure": None,
+                    "head_branch": row.get("QA_HEAD_BRANCH") or None, "build_name": None,
+                    "run_id": row.get("QA_GH_RUN_ID") or None, "loaded": row.get("QA_LOADED_AT"),
+                }
+            r["total"] += 1
+            if row.get("QA_BEACON_SENT_AT"):
+                r["beacons"].append(row["QA_BEACON_SENT_AT"])
+            if (row.get("QA_VALIDATION_OUTCOME") or "").lower() == "failed":
+                r["failed"] += 1
+                r["first_failure"] = r["first_failure"] or row.get("QA_VALIDATION_NAME")
+
+    records = []
+    for r in runs.values():
+        beacons = pd.to_datetime(pd.Series(r.pop("beacons"), dtype="object"), utc=True, errors="coerce").dropna()
+        started = beacons.min() if len(beacons) else pd.NaT
+        ended = beacons.max() if len(beacons) else pd.NaT
+        loaded = pd.to_datetime(r.pop("loaded"), utc=True, errors="coerce")
+        r.update({
+            "started_at": started, "ended_at": ended,
+            "duration_s": (ended - started).total_seconds() if pd.notna(started) else None,
+            "steps_total": None, "steps_failed": None,
+            "validations_total": r.pop("total"), "validations_failed": r.pop("failed"),
+            "error": None, "passed": r["first_failure"] is None, "_created": loaded,
+        })
+        records.append(r)
+    return _finalize(pd.DataFrame(records), path)
+
+
+def _finalize(df: pd.DataFrame, path: Path) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(columns=COLUMNS)
+    for col in ("started_at", "ended_at"):  # all-empty columns (slim exports) arrive as object dtype
+        df[col] = pd.to_datetime(df[col], utc=True, errors="coerce")
+    created = pd.to_datetime(df.pop("_created"), utc=True, errors="coerce")
+    from_name = df["source_file"].map(_file_timestamp)
+    when = df["started_at"].fillna(created).fillna(from_name)
+    df["run_date"] = when.dt.tz_convert("America/New_York").dt.date
+    df["status"] = df["passed"].map({True: "Passed", False: "Failed"}).fillna("Unknown")
+    df["passed"] = df["passed"].astype("boolean")
+    df["export_file"] = path.name
+    return df[COLUMNS]
+
+
+def _header(path: Path) -> list[str]:
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return next(csv.reader(f), [])
+
+
 def parse_export(path: Path) -> pd.DataFrame:
+    header = _header(path)
+    if "QA_SOURCE_FILE" in header and "PAYLOAD" not in header:
+        return _parse_event_export(path)
     records = []
     with open(path, newline="", encoding="utf-8-sig") as f:
         for row in csv.DictReader(f):
@@ -118,21 +191,7 @@ def parse_export(path: Path) -> pd.DataFrame:
                 rec["test_name"] = _test_name_from_file(row.get("SOURCE_FILE", ""))
             records.append(rec)
 
-    df = pd.DataFrame(records)
-    if df.empty:
-        return pd.DataFrame(columns=COLUMNS)
-
-    # Date: when the test ran; fall back to artifact creation time, then the file name timestamp.
-    for col in ("started_at", "ended_at"):  # all-empty columns (slim exports) arrive as object dtype
-        df[col] = pd.to_datetime(df[col], utc=True, errors="coerce")
-    created = pd.to_datetime(df.pop("_created"), utc=True, errors="coerce")
-    from_name = df["source_file"].map(_file_timestamp)
-    when = df["started_at"].fillna(created).fillna(from_name)
-    df["run_date"] = when.dt.tz_convert("America/New_York").dt.date
-    df["status"] = df["passed"].map({True: "Passed", False: "Failed"}).fillna("Unknown")
-    df["passed"] = df["passed"].astype("boolean")
-    df["export_file"] = path.name
-    return df[COLUMNS]
+    return _finalize(pd.DataFrame(records), path)
 
 
 def list_exports(*folders: Path) -> list[Path]:
@@ -149,7 +208,7 @@ def load_export(path: Path) -> pd.DataFrame:
     """Parse once, then reuse an on-disk cache keyed by file name, size, and mtime."""
     st = path.stat()
     CACHE_DIR.mkdir(exist_ok=True)
-    cache = CACHE_DIR / f"{path.stem}__{st.st_size}_{int(st.st_mtime)}__v2.pkl"  # bump v when COLUMNS change
+    cache = CACHE_DIR / f"{path.stem}__{st.st_size}_{int(st.st_mtime)}__v3.pkl"  # bump v when COLUMNS change
     if cache.exists():
         return pd.read_pickle(cache)
     df = parse_export(path)
